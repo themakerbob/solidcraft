@@ -518,6 +518,7 @@ pub const SECTIONS: &[Section] = &[
         promoted: 4,
         ids: &[
             "drawing.view.base.planned",
+            "drawing.view.projected.planned",
             "drawing.view.section.planned",
             "drawing.view.detail.planned",
             "drawing.view.break",
@@ -1960,10 +1961,10 @@ mod tests {
         let buttons = crate::toolbar_custom::buttons(&h.app, "DRAWING LAYOUT", "VIEWS", &views, count);
         assert_eq!(
             buttons.iter().map(|command| command.id).collect::<Vec<_>>(),
-            ["drawing.view.base.planned", "drawing.view.section.planned", "drawing.view.detail.planned", "drawing.view.break"]
+            ["drawing.view.base.planned", "drawing.view.projected.planned", "drawing.view.section.planned", "drawing.view.detail.planned"]
         );
         assert!(views.iter().any(|command| command.id == "drawing.view.flat_pattern"));
-        assert!(!views.iter().any(|command| command.id == "drawing.view.projected.planned"));
+        assert!(views.iter().any(|command| command.id == "drawing.view.projected.planned"));
         assert_eq!(panels("DRAWING LAYOUT"), ["VIEWS", "ARRANGE", "INSERT"]);
         assert_eq!(panels("DRAWING ANNOTATE"), ["MEASURE", "NOTES", "SYMBOLS", "ARRANGE"]);
         assert_eq!(panels("DRAWING PARTS"), ["ASSEMBLY", "TABLES"]);
@@ -1978,7 +1979,7 @@ mod tests {
         let buttons = crate::toolbar_custom::buttons(&h.app, "DRAWING LAYOUT", "VIEWS", &views, count);
         assert_eq!(
             buttons.iter().map(|command| command.id).collect::<Vec<_>>(),
-            ["drawing.view.base.planned", "drawing.view.section.planned", "drawing.view.detail.planned", "drawing.view.flat_pattern"]
+            ["drawing.view.base.planned", "drawing.view.projected.planned", "drawing.view.section.planned", "drawing.view.flat_pattern"]
         );
     }
 

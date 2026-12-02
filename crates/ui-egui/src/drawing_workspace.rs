@@ -452,6 +452,28 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "drawing.parts_list" => "drawing.table.add",
         command => command,
     };
+    if matches!(id, "drawing.view.projected" | "drawing.view.projected.planned") {
+        let parent = match &app.session.selection[..] {
+            [solidcraft_engine::Sel::Drawing { drawing, object }]
+                if app.session.open_drawing == Some(*drawing) => Some(*object),
+            _ => None,
+        };
+        // A single eligible view on this sheet is an unambiguous parent.
+        let parent = parent.or_else(|| {
+            let sheet = active_sheet(app)?;
+            let drawing = app.session.drawing("drawing.view.projected").ok()?;
+            let mut candidates = drawing.views.iter().filter(|v| v.sheet == sheet && drawing.can_project_from(v.id).is_ok());
+            let first = candidates.next()?.id;
+            candidates.next().is_none().then_some(first)
+        });
+        if let Some(parent) = parent {
+            if start_projected(app, parent) {
+                return true;
+            }
+        }
+        app.set_status("Select a drawing view before starting Projected View.", true);
+        return true;
+    }
     if !prepare_editor(app, command) {
         return true;
     }

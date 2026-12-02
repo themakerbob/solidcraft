@@ -148,7 +148,11 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         KindParam::Overall { body, path, direction } => Some(overall_kind(s, &record, view, body, path, *direction == Some(OverallAxis::Vertical))?),
         _ => None,
     };
-    let (doc, model) = (&s.doc, &s.model);
+    // Resolve picks against the same source session as the rendered view.
+    let mut sessions = crate::drawing_view::ViewSessions::new(s);
+    let resolved = record.resolve_view(view).map_err(|why| bad(ADD, why.to_string()))?;
+    let from = sessions.of(&resolved).map_err(|why| bad(ADD, why.to_string()))?;
+    let (doc, model) = (&from.doc, &from.model);
     let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
     let corner = |c: &CornerParam| doc.corner_reference(model, &c.pick, &c.path).map_err(|why| bad(ADD, why.to_string()));
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));

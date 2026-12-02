@@ -23,7 +23,7 @@ const ORIENTATIONS: [(&str, &str); 7] = [
     ("back", "ui.back"),
     ("iso", "ui.drawing_panel.iso"),
 ];
-const SCALES: [&str; 5] = ["1:4", "1:2", "1:1", "2:1", "4:1"];
+const SCALES: [&str; 11] = ["1:4", "1:2", "1:1", "2:1", "4:1", "1:5", "1:10", "1:20", "1:50", "5:1", "10:1"];
 const STYLES: [VisualStyle; 2] = [VisualStyle::Visible, VisualStyle::VisibleHidden];
 
 /// What a base view can draw: the whole design, then every component occurrence nested ones
