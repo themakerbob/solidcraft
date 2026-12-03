@@ -139,6 +139,7 @@ pub(crate) enum Shape {
     Round(Vec2),
     /// A genuine model vertex, with its paper and design coordinates.
     Point(Vec2, Vec3),
+    SilhouettePoint(Vec2, bool, bool),
     /// Neither: a spline, or an ellipse a tilted circle makes.
     Other,
 }
@@ -241,6 +242,9 @@ impl Picked {
     /// Whether `other` is this pick again: the same edge, or the same outline line (a cylinder's two
     /// outline lines share their face, so their strokes tell them apart).
     fn same(&self, other: &Picked) -> bool {
+        if matches!(self.shape, Shape::SilhouettePoint(..)) || matches!(other.shape, Shape::SilhouettePoint(..)) {
+            return self.body == other.body && self.of == other.of && self.path == other.path && self.shape == other.shape;
+        }
         if matches!(self.shape, Shape::Point(..)) || matches!(other.shape, Shape::Point(..)) {
             return matches!((self.shape, other.shape), (Shape::Point(_, a), Shape::Point(_, b)) if a == b)
                 && self.body == other.body && self.path == other.path;
@@ -272,6 +276,20 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
     let resolved = drawing.resolve_view(view).ok()?;
     let mut sessions = solidcraft_engine::drawing_view::ViewSessions::new(&app.session);
     let source = sessions.of(&resolved).ok()?;
+    if picks.iter().any(|p| matches!(p.shape, Shape::SilhouettePoint(..))) {
+        let [first, second] = picks else { return None };
+        let anchor = |p: &Picked| -> Option<(Vec2, Value)> {
+            match p.shape {
+                Shape::SilhouettePoint(at, positive, end) => Some((at, json!({"silhouette": {"face": p.edge(), "positive": positive, "end": end}}))),
+                Shape::Point(at, model) => Some((at, json!({"corner": {"point": [model.x, model.y, model.z], "path": p.path}}))),
+                Shape::Round(at) => Some((at, json!({"corner": p.centre()}))),
+                _ => None,
+            }
+        };
+        let (a, pa) = anchor(first)?;
+        let (b, pb) = anchor(second)?;
+        return Some(json!({"projected_points": {"a": pa, "b": pb, "direction": axis_name(linear_axis(a, b, at))}}));
+    }
     if let Some(first) = picks.iter().find(|p| p.is_outline()) {
         let Shape::Straight([a, b]) = first.shape else { return None };
         let face = source.doc.face_reference(&source.model, &EdgePick::Index { body: first.body.clone(), index: first.index() }, &first.path).ok()?;
@@ -285,6 +303,16 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
             if x.min(y) > 1e-4 || (x-y).abs() < 1e-6 { None } else { Some(x < y) }
         };
         let positive = side(a)?;
+        if picks.len() == 2 {
+            if let Some(other) = picks.iter().find(|p| !p.is_outline()) {
+                if let Shape::Straight(line) = other.shape {
+                    let (vertex, d0, sweep) = smaller_angle([a, b], line)?;
+                    let t = at - vertex;
+                    let other_side = !(in_sector(d0, sweep, t) || in_sector(-d0, sweep, t));
+                    return Some(json!({"silhouette_angle": {"face": first.edge(), "positive": positive, "edge": other.edge(), "other_side": other_side}}));
+                }
+            }
+        }
         let (opposite, direction) = match picks {
             [_] => (false, json!(axis_name(linear_axis(a, b, at)))),
             [_, second] if second.is_outline() && second.body == first.body && second.of == first.of && second.path == first.path => {
@@ -300,7 +328,7 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
         [one] => match one.shape {
             Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
-            Shape::Point(..) | Shape::Other => return None,
+            Shape::SilhouettePoint(..) | Shape::Point(..) | Shape::Other => return None,
         },
         [first, second] => match (first.shape, second.shape) {
             (Shape::Point(a, p), Shape::Point(b, q)) => json!({"linear": {
@@ -409,7 +437,37 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option
             shape = Shape::Point(paper, model);
         }
     }
+    if let (Of::Outline(index), Shape::Straight([a, b])) = (of, shape) {
+        if let Some((paper, positive, end)) = silhouette_snap(app, hit.view, &hit.body.body, &hit.body.path, index, [a,b], point, band) {
+            shape = Shape::SilhouettePoint(paper, positive, end);
+        }
+    }
     Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape, stroke: hit.path })))
+}
+
+/// Snap only to analytic generator endpoints matching the picked visible stroke.
+fn silhouette_snap(app: &SolveApp, view: u64, body: &str, path: &[u64], index: usize,
+    [a,b]: [Vec2;2], pointer: Vec2, band: f64) -> Option<(Vec2,bool,bool)> {
+    let drawing = app.session.drawing(COMMAND).ok()?;
+    let resolved = drawing.resolve_view(view).ok()?;
+    let mut sessions = solidcraft_engine::drawing_view::ViewSessions::new(&app.session);
+    let source = sessions.of(&resolved).ok()?;
+    let face = source.doc.face_reference(&source.model, &EdgePick::Index { body: body.to_owned(), index }, path).ok()?;
+    let generators = source.doc.cylinder_generators(&source.model, &face, &resolved.basis).ok()?;
+    let frame = drawing_scene::cached_view_frame(&app.session, drawing.id, view)?;
+    let centre = drawing.view_centre(view).ok()?;
+    let dir = (b-a).normalized()?;
+    let mut best = None;
+    let mut distance = band;
+    for (side, ends) in generators.iter().enumerate() {
+        for (end, model) in ends.iter().enumerate() {
+            let paper = frame.to_paper(*model) + centre;
+            if (paper-a).cross(dir).abs() > 1e-4 || paper.dist(a).min(paper.dist(b)) > 1e-4 { continue; }
+            let d = pointer.dist(paper);
+            if d <= distance { distance = d; best = Some((paper, side == 0, end == 1)); }
+        }
+    }
+    best
 }
 
 /// Match the visible stroke to the full projected model edge before snapping.
@@ -514,7 +572,7 @@ pub(crate) fn place_preview(app: &mut SolveApp) -> bool {
 /// Paints a picked edge's stroke, so the picks show.
 fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
     let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
-    if let Shape::Point(p, _) = shape {
+    if let Shape::Point(p, _) | Shape::SilhouettePoint(p, _, _) = shape {
         painter.circle_stroke(at.screen(p), 5.0, stroke);
         return;
     }

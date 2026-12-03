@@ -156,8 +156,14 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
     let corner = |c: &CornerParam| doc.corner_reference(model, &c.pick, &c.path).map_err(|why| bad(ADD, why.to_string()));
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));
+    let projected_point = |p: &crate::schema::drawing_dimension::ProjectedPointParam| -> Result<solidcraft_doc::drawing::dimension::ProjectedPoint> {
+        use crate::schema::drawing_dimension::ProjectedPointParam as P;
+        use solidcraft_doc::drawing::dimension::ProjectedPoint as Q;
+        Ok(match p { P::Corner(c) => Q::Corner(corner(c)?), P::Silhouette { face: f, positive, end } => Q::Silhouette { face: face(f)?, positive: *positive, end: *end } })
+    };
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
     let kind = match request.kind {
+        KindParam::ProjectedPoints { a, b, direction } => DimensionKind::ProjectedPoints { a: projected_point(&a)?, b: projected_point(&b)?, direction, reading: Reading::Projected },
         KindParam::Linear { a, b, direction, reading } => DimensionKind::Linear {
             a: corner(&a)?,
             b: corner(&b)?,
@@ -173,6 +179,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             DimensionKind::Angle { a: edge(&a)?, b: edge(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
         }
         KindParam::Radial { edge: e, diameter } => DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(false) },
+        KindParam::SilhouetteAngle { face: f, positive, edge: e, other_side } => DimensionKind::SilhouetteAngle { face: face(&f)?, positive, edge: edge(&e)?, reading: Reading::Projected, other_side },
         KindParam::SilhouetteLength { face: f, positive, opposite, direction } => DimensionKind::SilhouetteLength { face: face(&f)?, positive, opposite, direction: direction.unwrap_or(LinearDirection::Aligned), reading: Reading::Projected },
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
         KindParam::Sphere { face: f } => DimensionKind::Sphere { face: face(&f)? },
@@ -421,8 +428,13 @@ pub(super) fn repair_reference(s: &mut Session, cmd: &str, now: Status, put: imp
 fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
     let fits = slots(kind);
     let found = match kind {
+        DimensionKind::ProjectedPoints { a, b, .. } => a_or_b(slot, a, b).map(|p| match p {
+            solidcraft_doc::drawing::dimension::ProjectedPoint::Corner(p) => Slot::Point(p),
+            solidcraft_doc::drawing::dimension::ProjectedPoint::Silhouette { face, .. } => Slot::Face(face),
+        }),
         DimensionKind::Linear { a, b, .. } => a_or_b(slot, a, b).map(Slot::Point),
         DimensionKind::Length { edge, .. } | DimensionKind::Radial { edge, .. } => (slot == SlotParam::Edge).then_some(Slot::Edge(edge)),
+        DimensionKind::SilhouetteAngle { face, edge, .. } => match slot { SlotParam::Face => Some(Slot::Face(face)), SlotParam::Edge => Some(Slot::Edge(edge)), _ => None },
         DimensionKind::Angle { a, b, .. } => a_or_b(slot, a, b).map(Slot::Edge),
         DimensionKind::Chain { points, .. } => match slot {
             SlotParam::Point(k) => points.get_mut(k).map(Slot::Point),
@@ -454,8 +466,10 @@ fn a_or_b<'a, T>(slot: SlotParam, a: &'a mut T, b: &'a mut T) -> Option<&'a mut 
 /// The slots a dimension of `kind` has, for a message.
 fn slots(kind: &DimensionKind) -> String {
     match kind {
+        DimensionKind::ProjectedPoints { .. } => "`a` and `b`, its projected points".into(),
         DimensionKind::Linear { .. } => "`a` and `b`, its corners".into(),
         DimensionKind::Length { .. } | DimensionKind::Radial { .. } => "`edge`".into(),
+        DimensionKind::SilhouetteAngle { .. } => "`face` and `edge`".into(),
         DimensionKind::Angle { .. } => "`a` and `b`, its edges".into(),
         DimensionKind::Chain { points, .. } => format!("its points, 0 to {}", points.len().saturating_sub(1)),
         DimensionKind::Baseline { targets, .. } | DimensionKind::Ordinate { targets, .. } => {
@@ -634,14 +648,14 @@ fn change(
         return Err(bad(EDIT, "`diameter` is a radial dimension's"));
     }
     match &mut dimension.kind {
-        DimensionKind::SilhouetteLength { direction, reading, .. } | DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
+        DimensionKind::ProjectedPoints { direction, reading, .. } | DimensionKind::SilhouetteLength { direction, reading, .. } | DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
             if set.other_side.is_some() {
                 return Err(bad(EDIT, "`other_side` is an angle's"));
             }
             *direction = set.direction.unwrap_or(*direction);
             *reading = set.reading.unwrap_or(*reading);
         }
-        DimensionKind::Angle { reading, other_side, .. } => {
+        DimensionKind::SilhouetteAngle { reading, other_side, .. } | DimensionKind::Angle { reading, other_side, .. } => {
             if set.direction.is_some() {
                 return Err(bad(EDIT, "an angle has no `direction`: it measures between its edges' lines"));
             }
@@ -703,10 +717,10 @@ fn change(
 /// The direction, reading, side and diameter of a dimension's kind, where it has them.
 fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Reading>, bool, bool) {
     match kind {
-        DimensionKind::SilhouetteLength { direction, reading, .. } | DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
+        DimensionKind::ProjectedPoints { direction, reading, .. } | DimensionKind::SilhouetteLength { direction, reading, .. } | DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
             (Some(*direction), Some(*reading), false, false)
         }
-        DimensionKind::Angle { reading, other_side, .. } => (None, Some(*reading), *other_side, false),
+        DimensionKind::SilhouetteAngle { reading, other_side, .. } | DimensionKind::Angle { reading, other_side, .. } => (None, Some(*reading), *other_side, false),
         DimensionKind::Radial { diameter, .. } => (None, None, false, *diameter),
         DimensionKind::Chain { direction, .. }
         | DimensionKind::Baseline { direction, .. }

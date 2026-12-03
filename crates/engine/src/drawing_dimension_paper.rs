@@ -215,11 +215,11 @@ fn pieces(dimension: &Dimension, resolved: &Resolved, on: &[Vec2], set: &impl Fn
     let (offset, place) = (dimension.offset_mm, &dimension.text);
     let text = || set(resolved.text.as_deref());
     match (&dimension.kind, on) {
-        (DimensionKind::SilhouetteLength { direction, .. } | DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b]) => {
+        (DimensionKind::ProjectedPoints { direction, .. } | DimensionKind::SilhouetteLength { direction, .. } | DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
             Some(vec![linear(a, b, coords, offset, place, text())])
         }
-        (DimensionKind::Angle { other_side, .. }, &[a0, a1, b0, b1]) => Some(vec![angular([a0, a1], [b0, b1], *other_side, offset, place, text())?]),
+        (DimensionKind::SilhouetteAngle { other_side, .. } | DimensionKind::Angle { other_side, .. }, &[a0, a1, b0, b1]) => Some(vec![angular([a0, a1], [b0, b1], *other_side, offset, place, text())?]),
         // As an angle's, between its silhouettes running out from the apex, whatever its size: the
         // larger side when they are more than a right angle apart.
         (DimensionKind::Cone { .. }, &[a0, a1, b0, b1]) => {
@@ -297,7 +297,7 @@ pub(crate) fn dragged(
         if text.pending { Err(NotDragged::TextWaits) } else { Ok(text.half) }
     };
     match (&dimension.kind, on.as_slice(), drag) {
-        (DimensionKind::SilhouetteLength { direction, .. } | DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b], _) => {
+        (DimensionKind::ProjectedPoints { direction, .. } | DimensionKind::SilhouetteLength { direction, .. } | DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b], _) => {
             let coords = LineCoords::forward(*direction, b - a).ok_or(NotDragged::NoPlace)?;
             linear_dragged(a, b, coords, place, drag, &half)
         }
@@ -313,7 +313,7 @@ pub(crate) fn dragged(
             Ok((encode_text(&DimFrame::Linear { p0: *first, p1: *last, dir: coords.unit }, p).y, place))
         }
         // Its arc is the offset's size round the vertex, its text towards its place.
-        (DimensionKind::Angle { .. } | DimensionKind::Cone { .. }, &[a0, a1, b0, b1], _) => {
+        (DimensionKind::SilhouetteAngle { .. } | DimensionKind::Angle { .. } | DimensionKind::Cone { .. }, &[a0, a1, b0, b1], _) => {
             let vertex = meet([a0, a1], [b0, b1]).ok_or(NotDragged::NoPlace)?;
             Ok(match drag {
                 Drag::Text(p) => (p.dist(vertex).copysign(offset), TextPlace::At([p.x, p.y])),

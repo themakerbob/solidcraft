@@ -30,6 +30,13 @@ const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's p
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
 const NUMBERED_SLOTS: usize = if MAX_CHAIN_POINTS > MAX_SET_TARGETS { MAX_CHAIN_POINTS } else { MAX_SET_TARGETS };
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProjectedPointParam {
+    Corner(CornerParam),
+    Silhouette { face: FaceParam, positive: bool, end: bool },
+}
+
 /// An edge to measure: what picks it, and the occurrences its body is placed through.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EdgeParam {
@@ -310,6 +317,7 @@ fn deserialize_path<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Erro
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum KindParam {
+    ProjectedPoints { a: ProjectedPointParam, b: ProjectedPointParam, #[schemars(with = "Value")] direction: LinearDirection },
     /// The distance between two corners.
     Linear {
         a: CornerParam,
@@ -355,6 +363,13 @@ pub enum KindParam {
     },
     /// A whole cylinder's diameter between its two silhouettes, on a view that doesn't look along
     /// its axis.
+    SilhouetteAngle {
+        face: FaceParam,
+        positive: bool,
+        edge: EdgeParam,
+        #[serde(default)]
+        other_side: bool,
+    },
     SilhouetteLength {
         face: FaceParam,
         positive: bool,

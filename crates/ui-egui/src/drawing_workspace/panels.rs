@@ -487,7 +487,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let item = drawing.dimension(selected)?;
         let kind = match item.kind {
             DimensionKind::Length { .. } => 1,
-            DimensionKind::Angle { .. } => 2,
+            DimensionKind::SilhouetteAngle { .. } | DimensionKind::Angle { .. } => 2,
             _ => 0,
         };
         Some((kind, item.offset_mm, usize::from(item.decimals), item.override_text.clone().unwrap_or_default()))
@@ -561,7 +561,7 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
     let selected = drawing.and_then(|drawing| drawing.dimensions.iter().find(|item| Some(item.id) == selected));
     let kind = selected.map_or(0, |item| match item.kind {
         DimensionKind::Length { .. } => 1,
-        DimensionKind::Angle { .. } => 2,
+        DimensionKind::SilhouetteAngle { .. } | DimensionKind::Angle { .. } => 2,
         _ => 0,
     });
     ui.add_enabled_ui(false, |ui| {

@@ -294,6 +294,8 @@ pub enum DimensionKind {
     /// its axis: the cylinder a face of it lies on.
     Cylinder { face: ModelFace },
     /// A single cylinder generator, or the distance across its two generators.
+    SilhouetteAngle { face: ModelFace, positive: bool, edge: ModelEdge, reading: Reading, other_side: bool },
+    ProjectedPoints { a: ProjectedPoint, b: ProjectedPoint, direction: LinearDirection, reading: Reading },
     SilhouetteLength { face: ModelFace, positive: bool, opposite: bool, direction: LinearDirection, reading: Reading },
     /// A sphere's size, on any view: its diameter when the body's faces on the sphere a face of it
     /// lies on are the whole sphere, else its radius.
@@ -313,8 +315,10 @@ impl DimensionKind {
     /// dimension's references goes through.
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
+            DimensionKind::ProjectedPoints { a, b, .. } => vec![a.reference(), b.reference()],
             DimensionKind::Linear { a, b, .. } => vec![Reference::Point(a), Reference::Point(b)],
             DimensionKind::Length { edge, .. } | DimensionKind::Radial { edge, .. } => vec![Reference::Edge(edge)],
+            DimensionKind::SilhouetteAngle { face, edge, .. } => vec![Reference::Face(face), Reference::Edge(edge)],
             DimensionKind::Angle { a, b, .. } => vec![Reference::Edge(a), Reference::Edge(b)],
             DimensionKind::Chain { points, .. } => points.iter().map(Reference::Point).collect(),
             DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. } => {
@@ -334,6 +338,22 @@ impl DimensionKind {
     /// Whether it reads an angle, as its label says: between two edges, or a cone's.
     pub fn is_angle(&self) -> bool {
         label_of(self) == Some(LabelKind::Angle)
+    }
+}
+
+/// A model corner or a view-dependent cylinder generator endpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProjectedPoint {
+    Corner(ModelPoint),
+    Silhouette { face: ModelFace, positive: bool, end: bool },
+}
+impl ProjectedPoint {
+    fn reference(&self) -> Reference<'_> {
+        match self { Self::Corner(p) => Reference::Point(p), Self::Silhouette { face, .. } => Reference::Face(face) }
+    }
+    fn check(&self) -> Result<()> {
+        match self { Self::Corner(p) => check_point(p), Self::Silhouette { face, .. } => check_face(face) }
     }
 }
 
@@ -448,6 +468,9 @@ impl Drawing {
         let on = || format!("it is on view {}, which the drawing doesn't have", ids::encode(d.view));
         require(self.view(d.view).is_some(), on)?;
         match &d.kind {
+            DimensionKind::ProjectedPoints { a, b, direction, reading } => {
+                a.check()?; b.check()?; check_direction(*direction, *reading)?;
+            }
             DimensionKind::Linear { a, b, direction, reading } => {
                 check_point(a)?;
                 check_point(b)?;
@@ -461,6 +484,7 @@ impl Drawing {
                 check_edge(a)?;
                 check_edge(b)?;
             }
+            DimensionKind::SilhouetteAngle { face, edge, .. } => { check_face(face)?; check_edge(edge)?; },
             DimensionKind::Radial { edge, .. } => check_edge(edge)?,
             DimensionKind::Chain { points, direction } => {
                 check_chain_length(points.len())?;
@@ -1201,6 +1225,12 @@ impl<'a> Lookup<'a> {
     fn measure(&mut self, d: &Dimension, basis: &Plane) -> std::result::Result<Found, Status> {
         let unmeasurable = |e: Invalid| Status::Unmeasurable(e.0.to_string());
         match &d.kind {
+            DimensionKind::ProjectedPoints { a, b, direction, reading } => {
+                let (p, exact_a) = self.projected_point(a, basis)?;
+                let (q, exact_b) = self.projected_point(b, basis)?;
+                let measured = measure::linear(basis, p, q, *direction, *reading).map_err(unmeasurable)?;
+                Ok(Found::new(measured, vec![p, q], exact_a && exact_b))
+            }
             DimensionKind::Linear { a, b, direction, reading } => {
                 let (a, exact_a) = self.corner(a)?;
                 let (b, exact_b) = self.corner(b)?;
@@ -1251,6 +1281,18 @@ impl<'a> Lookup<'a> {
                     return Err(Status::Unmeasurable("a target in line with its origin has no distance to dimension".into()));
                 }
                 Ok(Found { members: set.members, ..Found::new(set.farthest, points, exact) })
+            }
+            DimensionKind::SilhouetteAngle { face, positive, edge, reading, other_side } => {
+                let on = self.on_cylinder(face)?;
+                let side = measure::silhouette_side(basis, on.cylinder.axis).map_err(unmeasurable)?;
+                let way = if *positive { side } else { -side };
+                if !on.covers(way) { return Err(Status::Unmeasurable("the selected cylinder silhouette is no longer on the face".into())); }
+                let a = on.ends(way);
+                let exact_a = on.exact;
+                let (b, exact_b) = self.line(edge)?;
+                let between = measure::angle(basis, (a[0], a[1]), AngleFrom::Edge(b[0], b[1]), *reading).map_err(unmeasurable)?;
+                let value = between_lines(between.value, *other_side);
+                Ok(Found::new(Measured { value, ..between }, vec![a[0], a[1], b[0], b[1]], exact_a && exact_b))
             }
             DimensionKind::SilhouetteLength { face, positive, opposite, direction, reading } => {
                 let on = self.on_cylinder(face)?;
@@ -1455,6 +1497,19 @@ impl<'a> Lookup<'a> {
 
     /// The point `point` names, in the design's frame: a corner, the one end all its named edges
     /// (or their pieces) share, or a centre.
+    fn projected_point(&mut self, point: &ProjectedPoint, basis: &Plane) -> std::result::Result<(Vec3, bool), Status> {
+        match point {
+            ProjectedPoint::Corner(p) => self.corner(p),
+            ProjectedPoint::Silhouette { face, positive, end } => {
+                let on = self.on_cylinder(face)?;
+                let side = measure::silhouette_side(basis, on.cylinder.axis).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+                let way = if *positive { side } else { -side };
+                if !on.covers(way) { return Err(Status::Unmeasurable("the selected cylinder silhouette is no longer on the face".into())); }
+                Ok((on.ends(way)[usize::from(*end)], on.exact))
+            }
+        }
+    }
+
     pub(super) fn corner(&mut self, point: &ModelPoint) -> std::result::Result<(Vec3, bool), Status> {
         if point.centre {
             return self.centre(point);
@@ -1851,11 +1906,11 @@ fn ray_on(
 /// members', and for a sphere, whose measure says (SØ or SR).
 fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
     match kind {
-        DimensionKind::Angle { .. } | DimensionKind::Cone { .. } => Some(LabelKind::Angle),
+        DimensionKind::SilhouetteAngle { .. } | DimensionKind::Angle { .. } | DimensionKind::Cone { .. } => Some(LabelKind::Angle),
         DimensionKind::Radial { diameter: false, .. } => Some(LabelKind::Radius),
         DimensionKind::Radial { diameter: true, .. } | DimensionKind::Cylinder { .. } => Some(LabelKind::Diameter),
         DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. } | DimensionKind::Sphere { .. } => None,
-        DimensionKind::SilhouetteLength { .. } | DimensionKind::Linear { .. } | DimensionKind::Length { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => {
+        DimensionKind::ProjectedPoints { .. } | DimensionKind::SilhouetteLength { .. } | DimensionKind::Linear { .. } | DimensionKind::Length { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => {
             Some(LabelKind::Length)
         }
     }
