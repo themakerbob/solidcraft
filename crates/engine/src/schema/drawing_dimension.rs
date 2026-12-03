@@ -355,6 +355,15 @@ pub enum KindParam {
     },
     /// A whole cylinder's diameter between its two silhouettes, on a view that doesn't look along
     /// its axis.
+    SilhouetteLength {
+        face: FaceParam,
+        positive: bool,
+        #[serde(default)]
+        opposite: bool,
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+    },
     Cylinder {
         /// A face on the cylinder.
         face: FaceParam,

@@ -293,6 +293,8 @@ pub enum DimensionKind {
     /// A whole cylinder's diameter between its two silhouettes, on a view that doesn't look along
     /// its axis: the cylinder a face of it lies on.
     Cylinder { face: ModelFace },
+    /// A single cylinder generator, or the distance across its two generators.
+    SilhouetteLength { face: ModelFace, positive: bool, opposite: bool, direction: LinearDirection, reading: Reading },
     /// A sphere's size, on any view: its diameter when the body's faces on the sphere a face of it
     /// lies on are the whole sphere, else its radius.
     Sphere { face: ModelFace },
@@ -318,7 +320,7 @@ impl DimensionKind {
             DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. } => {
                 std::iter::once(origin).chain(targets).map(Reference::Point).collect()
             }
-            DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } => vec![Reference::Face(face)],
+            DimensionKind::SilhouetteLength { face, .. } | DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } => vec![Reference::Face(face)],
             DimensionKind::Silhouettes { a, b, .. } => vec![Reference::Face(&a.face), Reference::Face(&b.face)],
             DimensionKind::Faces { a, b, .. } => vec![Reference::Face(a), Reference::Face(b)],
         }
@@ -475,6 +477,7 @@ impl Drawing {
                 require(d.override_text.is_none(), instead)?;
             }
             DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } => check_face(face)?,
+            DimensionKind::SilhouetteLength { face, direction, reading, .. } => { check_face(face)?; check_direction(*direction, *reading)?; },
             DimensionKind::Silhouettes { a, b, direction } => {
                 check_face(&a.face)?;
                 check_face(&b.face)?;
@@ -749,6 +752,14 @@ impl Document {
 
     /// The face `pick` names, by its persistent name, as [`Document::edge_reference`] names an edge:
     /// a point must be on one face of one body (to the body's pick tolerance).
+    /// Candidate generators, in the same signed order used by SilhouetteLength.
+    pub fn cylinder_generators(&self, model: &Model, face: &ModelFace, basis: &Plane) -> std::result::Result<[[Vec3; 2]; 2], Status> {
+        let on = Lookup::new(self, model).on_cylinder(face)?;
+        let way = measure::silhouette_side(basis, on.cylinder.axis)
+    .map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+        Ok([on.ends(way), on.ends(-way)])
+    }
+
     pub fn face_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelFace> {
         let mut picker = Picker::new(self, model, path);
         let (body, face) = picker.face(pick)?;
@@ -1240,6 +1251,18 @@ impl<'a> Lookup<'a> {
                     return Err(Status::Unmeasurable("a target in line with its origin has no distance to dimension".into()));
                 }
                 Ok(Found { members: set.members, ..Found::new(set.farthest, points, exact) })
+            }
+            DimensionKind::SilhouetteLength { face, positive, opposite, direction, reading } => {
+                let on = self.on_cylinder(face)?;
+                let side = measure::silhouette_side(basis, on.cylinder.axis).map_err(unmeasurable)?;
+                let way = if *positive { side } else { -side };
+                if !on.covers(way) || (*opposite && !on.covers(-way)) {
+                    return Err(Status::Unmeasurable("the selected cylinder silhouette is no longer on the face".into()));
+                }
+                let [a, end] = on.ends(way);
+                let b = if *opposite { on.ends(-way)[0] } else { end };
+                let measured = measure::linear(basis, a, b, *direction, *reading).map_err(unmeasurable)?;
+                Ok(Found::new(measured, vec![a, b], on.exact))
             }
             DimensionKind::Cylinder { face } => self.cylinder(face, basis),
             DimensionKind::Sphere { face } => self.sphere(face, basis),
@@ -1832,7 +1855,7 @@ fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
         DimensionKind::Radial { diameter: false, .. } => Some(LabelKind::Radius),
         DimensionKind::Radial { diameter: true, .. } | DimensionKind::Cylinder { .. } => Some(LabelKind::Diameter),
         DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. } | DimensionKind::Sphere { .. } => None,
-        DimensionKind::Linear { .. } | DimensionKind::Length { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => {
+        DimensionKind::SilhouetteLength { .. } | DimensionKind::Linear { .. } | DimensionKind::Length { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => {
             Some(LabelKind::Length)
         }
     }

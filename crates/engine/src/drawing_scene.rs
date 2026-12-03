@@ -568,11 +568,60 @@ pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Res
         return Ok(None);
     };
     let path = match group.items.get(at) {
-        // Moved as the sheet draws it ([`moved`]).
-        Some(Item::Stroke { path, .. }) => shifted(path, centre),
+        Some(Item::Stroke { path, pattern, .. }) => {
+            let mut joined = path.clone();
+            // Only join touching collinear fragments with the same topology owner
+            // and line pattern. Never turn two different model edges into one pick.
+            let owner = owners.items.get(at).copied().flatten();
+            if let Some((origin, dir, mut lo, mut hi)) = straight_span(path) {
+                loop {
+                    let before = (lo, hi);
+                    for (i, item) in group.items.iter().enumerate() {
+                        if owners.items.get(i).copied().flatten() != owner { continue; }
+                        let Item::Stroke { path: other, pattern: other_pattern, .. } = item else { continue };
+                        if other_pattern != pattern { continue; }
+                        let Some((a, axis, l, h)) = straight_span(other) else { continue };
+                        let p = a + axis * l;
+                        let q = a + axis * h;
+                        if (p - origin).cross(dir).abs() > 1e-6 || (q - origin).cross(dir).abs() > 1e-6 { continue; }
+                        let x = (p - origin).dot(dir);
+                        let y = (q - origin).dot(dir);
+                        let (left, right) = (x.min(y), x.max(y));
+                        if left <= hi + 1e-6 && right >= lo - 1e-6 {
+                            lo = lo.min(left);
+                            hi = hi.max(right);
+                        }
+                    }
+                    if before == (lo, hi) { break; }
+                }
+                joined = vec![Seg2::Line { a: origin + dir * lo, b: origin + dir * hi }];
+            }
+            shifted(&joined, centre)
+        }
         _ => Vec::new(),
     };
     Ok(Some(LineHit { view, body, source, distance_mm, path }))
+}
+
+/// A contiguous straight stroke in view-local paper coordinates.
+fn straight_span(path: &[Seg2]) -> Option<(Vec2, Vec2, f64, f64)> {
+    let Seg2::Line { a, b } = *path.first()? else { return None };
+    let dir = (b - a).normalized()?;
+    let mut spans = Vec::new();
+    for seg in path {
+        let Seg2::Line { a: p, b: q } = *seg else { return None };
+        if (p - a).cross(dir).abs() > 1e-6 || (q - a).cross(dir).abs() > 1e-6 { return None; }
+        let x = (p - a).dot(dir);
+        let y = (q - a).dot(dir);
+        spans.push((x.min(y), x.max(y)));
+    }
+    spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let (lo, mut hi) = *spans.first()?;
+    for (left, right) in spans.into_iter().skip(1) {
+        if left > hi + 1e-6 { return None; }
+        hi = hi.max(right);
+    }
+    Some((a, dir, lo, hi))
 }
 
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the
@@ -583,6 +632,12 @@ pub fn sheet_id(drawing: &Drawing, named: &str, cmd: &str) -> Result<u64> {
 }
 
 /// The last drawn boundary relative to the view centre, when available for a thumbnail.
+pub fn cached_view_frame(s: &Session, drawing: u64, view: u64) -> Option<ViewFrame> {
+    let cache = &s.drawing_scenes;
+    if cache.drawing != Some(drawing) { return None; }
+    cache.views.get(&view)?.drawn.frame
+}
+
 pub fn cached_view_boundary(s: &Session, drawing: u64, view: u64) -> Option<Aabb2> {
     let cache = &s.drawing_scenes;
     if cache.drawing != Some(drawing) {

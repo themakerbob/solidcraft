@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use solidcore_record::{Seg2, Vec2, Vec3};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
-    doc::{drawing::dimension::EdgePick, ids},
+    doc::{drawing::dimension::{CornerPick, EdgePick}, ids},
     drawing_scene,
-    geom::{Seg2Geom, Vec2Geom},
+    geom::{PlaneGeom, Seg2Geom, Vec2Geom},
 };
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
@@ -137,6 +137,8 @@ pub(crate) enum Shape {
     Straight([Vec2; 2]),
     /// A circle or an arc about its centre.
     Round(Vec2),
+    /// A genuine model vertex, with its paper and design coordinates.
+    Point(Vec2, Vec3),
     /// Neither: a spline, or an ellipse a tilted circle makes.
     Other,
 }
@@ -239,14 +241,23 @@ impl Picked {
     /// Whether `other` is this pick again: the same edge, or the same outline line (a cylinder's two
     /// outline lines share their face, so their strokes tell them apart).
     fn same(&self, other: &Picked) -> bool {
+        if matches!(self.shape, Shape::Point(..)) || matches!(other.shape, Shape::Point(..)) {
+            return matches!((self.shape, other.shape), (Shape::Point(_, a), Shape::Point(_, b)) if a == b)
+                && self.body == other.body && self.path == other.path;
+        }
         self.body == other.body && self.of == other.of && self.path == other.path && (!self.is_outline() || self.stroke == other.stroke)
     }
 
     /// One end of a straight edge as a corner, by its point in the design's frame.
-    fn end(&self, app: &SolveApp) -> Option<Value> {
+    fn end(&self, source: &solidcraft_engine::Session) -> Option<Value> {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        let [start, _]: [Vec3; 2] = app.session.doc.edge_line(&app.session.model, &pick, &self.path).ok()?;
-        Some(json!({"point": [start.x, start.y, start.z], "path": self.path}))
+        if let Ok([start, _]) = source.doc.edge_line(&source.model, &pick, &self.path) {
+            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
+        }
+        // A circular rim seen edge-on is a straight stroke. Its centre is on
+        // that projected line, so it is a valid anchor for perpendicular distance.
+        source.doc.corner_reference(&source.model, &CornerPick::Centre(pick), &self.path).ok()?;
+        Some(self.centre())
     }
 }
 
@@ -255,18 +266,59 @@ impl Picked {
 /// the angle between them or, parallel, the distance across them, a line and a circle from the line
 /// to the centre, two circles between their centres. A cylinder seen side on is measured by its
 /// outline: one of its outline lines, or both, is its Ø. An outline with anything else measures nothing.
-pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Value> {
+pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) -> Option<Value> {
+    // Use the same source model as the drawing view, including imported components.
+    let drawing = app.session.drawing(COMMAND).ok()?;
+    let resolved = drawing.resolve_view(view).ok()?;
+    let mut sessions = solidcraft_engine::drawing_view::ViewSessions::new(&app.session);
+    let source = sessions.of(&resolved).ok()?;
     if let Some(first) = picks.iter().find(|p| p.is_outline()) {
-        let one_cylinder = picks.iter().all(|p| p.body == first.body && p.of == first.of && p.path == first.path);
-        return one_cylinder.then(|| json!({"cylinder": {"face": first.edge()}}));
+        let Shape::Straight([a, b]) = first.shape else { return None };
+        let face = source.doc.face_reference(&source.model, &EdgePick::Index { body: first.body.clone(), index: first.index() }, &first.path).ok()?;
+        let generators = source.doc.cylinder_generators(&source.model, &face, &resolved.basis).ok()?;
+        let frame = drawing_scene::cached_view_frame(&app.session, drawing.id, view)?;
+        let centre = drawing.view_centre(view).ok()?;
+        let dir = (b - a).normalized()?;
+        let side = |p: Vec2| {
+            let distance = |i: usize| (frame.to_paper(generators[i][0]) + centre - p).cross(dir).abs();
+            let (x, y) = (distance(0), distance(1));
+            if x.min(y) > 1e-4 || (x-y).abs() < 1e-6 { None } else { Some(x < y) }
+        };
+        let positive = side(a)?;
+        let (opposite, direction) = match picks {
+            [_] => (false, json!(axis_name(linear_axis(a, b, at)))),
+            [_, second] if second.is_outline() && second.body == first.body && second.of == first.of && second.path == first.path => {
+                let Shape::Straight([p, _]) = second.shape else { return None };
+                if side(p)? == positive { return None; }
+                (true, across(dir))
+            }
+            _ => return None,
+        };
+        return Some(json!({"silhouette_length": {"face": first.edge(), "positive": positive, "opposite": opposite, "direction": direction}}));
     }
     Some(match picks {
         [one] => match one.shape {
             Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
-            Shape::Other => return None,
+            Shape::Point(..) | Shape::Other => return None,
         },
         [first, second] => match (first.shape, second.shape) {
+            (Shape::Point(a, p), Shape::Point(b, q)) => json!({"linear": {
+                "a": {"point": [p.x, p.y, p.z], "path": first.path},
+                "b": {"point": [q.x, q.y, q.z], "path": second.path},
+                "direction": axis_name(linear_axis(a, b, at))}}),
+            (Shape::Point(a, p), Shape::Round(b)) => json!({"linear": {
+                "a": {"point": [p.x, p.y, p.z], "path": first.path}, "b": second.centre(),
+                "direction": axis_name(linear_axis(a, b, at))}}),
+            (Shape::Round(a), Shape::Point(b, q)) => json!({"linear": {
+                "a": first.centre(), "b": {"point": [q.x, q.y, q.z], "path": second.path},
+                "direction": axis_name(linear_axis(a, b, at))}}),
+            (Shape::Point(_, p), Shape::Straight([a, b])) => json!({"linear": {
+                "a": {"point": [p.x, p.y, p.z], "path": first.path}, "b": second.end(source)?,
+                "direction": across((b - a).normalized()?)}}),
+            (Shape::Straight([a, b]), Shape::Point(_, q)) => json!({"linear": {
+                "a": first.end(source)?, "b": {"point": [q.x, q.y, q.z], "path": second.path},
+                "direction": across((b - a).normalized()?)}}),
             (Shape::Straight(a), Shape::Straight(b)) => match smaller_angle(a, b) {
                 Some((vertex, d0, sweep)) => {
                     let t = at - vertex;
@@ -275,14 +327,14 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
                 }
                 None => {
                     let dir = (a[1] - a[0]).normalized()?;
-                    json!({"linear": {"a": first.end(app)?, "b": second.end(app)?, "direction": across(dir)}})
+                    json!({"linear": {"a": first.end(source)?, "b": second.end(source)?, "direction": across(dir)}})
                 }
             },
             (Shape::Straight([p, q]), Shape::Round(_)) => {
-                json!({"linear": {"a": second.centre(), "b": first.end(app)?, "direction": across((q - p).normalized()?)}})
+                json!({"linear": {"a": second.centre(), "b": first.end(source)?, "direction": across((q - p).normalized()?)}})
             }
             (Shape::Round(_), Shape::Straight([p, q])) => {
-                json!({"linear": {"a": first.centre(), "b": second.end(app)?, "direction": across((q - p).normalized()?)}})
+                json!({"linear": {"a": first.centre(), "b": second.end(source)?, "direction": across((q - p).normalized()?)}})
             }
             (Shape::Round(c), Shape::Round(d)) => {
                 json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
@@ -350,7 +402,36 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
     };
-    Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path })))
+    let mut shape = shape_of(&hit.path);
+    // Only snap to verified model vertices, not HLR clipping points or arc extrema.
+    if let (Of::Edge(index), Shape::Straight([a, b])) = (of, shape) {
+        if let Some((paper, model)) = vertex_snap(app, hit.view, &hit.body.body, &hit.body.path, index, [a, b], point, band) {
+            shape = Shape::Point(paper, model);
+        }
+    }
+    Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape, stroke: hit.path })))
+}
+
+/// Match the visible stroke to the full projected model edge before snapping.
+fn vertex_snap(app: &SolveApp, view: u64, body: &str, path: &[u64], index: usize,
+    [a, b]: [Vec2; 2], pointer: Vec2, band: f64) -> Option<(Vec2, Vec3)> {
+    let drawing = app.session.drawing(COMMAND).ok()?;
+    let resolved = drawing.resolve_view(view).ok()?;
+    let mut sessions = solidcraft_engine::drawing_view::ViewSessions::new(&app.session);
+    let source = sessions.of(&resolved).ok()?;
+    let pick = EdgePick::Index { body: body.to_owned(), index };
+    let [mut p, mut q] = source.doc.edge_line(&source.model, &pick, path).ok()?;
+    let delta = (resolved.basis.to_local(q) - resolved.basis.to_local(p)) * resolved.scale.value.factor();
+    let run = b - a;
+    let tolerance = 1e-5 * run.len().max(1.0);
+    if (delta - run).len() > tolerance {
+        if (delta + run).len() > tolerance { return None; }
+        std::mem::swap(&mut p, &mut q);
+    }
+    let (paper, model) = if pointer.dist(a) <= pointer.dist(b) { (a, p) } else { (b, q) };
+    if pointer.dist(paper) > band { return None; }
+    source.doc.corner_reference(&source.model, &CornerPick::Point(model), path).ok()?;
+    Some((paper, model))
 }
 
 /// The overall size of the body of a lone straight edge, when the draft asks for it: along the edge,
@@ -383,7 +464,7 @@ pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
 /// What `drawing.dimension.add` takes for the picks with the text at `at`, or `None` when they make
 /// no dimension.
 fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
-    let kind = overall_kind(draft).or_else(|| kind_for(app, &draft.picks, at))?;
+    let kind = overall_kind(draft).or_else(|| kind_for(app, draft.view, &draft.picks, at))?;
     // A radius's text goes where the pointer is, its leader turned to it; the others' line or arc
     // passes through the pointer, their text on it, as a sketch dimension's line does.
     let drag = if kind.get("radial").is_some() { "text_to_mm" } else { "line_through_mm" };
@@ -433,6 +514,10 @@ pub(crate) fn place_preview(app: &mut SolveApp) -> bool {
 /// Paints a picked edge's stroke, so the picks show.
 fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
     let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
+    if let Shape::Point(p, _) = shape {
+        painter.circle_stroke(at.screen(p), 5.0, stroke);
+        return;
+    }
     if let Shape::Straight([a, b]) = shape {
         painter.line_segment([at.screen(a), at.screen(b)], stroke);
         return;
@@ -507,7 +592,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 // rather than taken and then a place on the sheet asked for in vain (#20181).
                 let mut picks = d.picks.clone();
                 picks.push(picked);
-                if kind_for(app, &picks, point).is_some() {
+                if kind_for(app, d.view, &picks, point).is_some() {
                     d.picks = picks;
                     d.preview = None;
                 } else {
@@ -612,7 +697,7 @@ mod tests {
         let pick = |index, shape| Picked { body: "Block".into(), of: Of::Edge(index), path: vec![block], shape, stroke: Vec::new() };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         for picks in [[pick(bottom, line(0.0)), pick(top, line(10.0))], [pick(rim, Shape::Round(Vec2::new(10.0, 10.0))), pick(bottom, line(0.0))]] {
-            let kind = kind_for(&app, &picks, Vec2::new(30.0, 5.0)).unwrap();
+            let kind = kind_for(&app, ids::decode(view.as_str().unwrap()).unwrap(), &picks, Vec2::new(30.0, 5.0)).unwrap();
             add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         }
     }

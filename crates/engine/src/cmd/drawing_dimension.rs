@@ -173,6 +173,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             DimensionKind::Angle { a: edge(&a)?, b: edge(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
         }
         KindParam::Radial { edge: e, diameter } => DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(false) },
+        KindParam::SilhouetteLength { face: f, positive, opposite, direction } => DimensionKind::SilhouetteLength { face: face(&f)?, positive, opposite, direction: direction.unwrap_or(LinearDirection::Aligned), reading: Reading::Projected },
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
         KindParam::Sphere { face: f } => DimensionKind::Sphere { face: face(&f)? },
         KindParam::Cone { face: f } => DimensionKind::Cone { face: face(&f)? },
@@ -432,7 +433,7 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
             SlotParam::Point(k) => targets.get_mut(k).map(Slot::Point),
             _ => None,
         },
-        DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } => {
+        DimensionKind::SilhouetteLength { face, .. } | DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } => {
             (slot == SlotParam::Face).then_some(Slot::Face(face))
         }
         DimensionKind::Silhouettes { a, b, .. } => a_or_b(slot, &mut a.face, &mut b.face).map(Slot::Face),
@@ -460,7 +461,7 @@ fn slots(kind: &DimensionKind) -> String {
         DimensionKind::Baseline { targets, .. } | DimensionKind::Ordinate { targets, .. } => {
             format!("`origin`, and its targets, 0 to {}", targets.len().saturating_sub(1))
         }
-        DimensionKind::Cylinder { .. } | DimensionKind::Sphere { .. } | DimensionKind::Cone { .. } => "`face`".into(),
+        DimensionKind::SilhouetteLength { .. } | DimensionKind::Cylinder { .. } | DimensionKind::Sphere { .. } | DimensionKind::Cone { .. } => "`face`".into(),
         DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => "`a` and `b`, its faces".into(),
     }
 }
@@ -633,7 +634,7 @@ fn change(
         return Err(bad(EDIT, "`diameter` is a radial dimension's"));
     }
     match &mut dimension.kind {
-        DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
+        DimensionKind::SilhouetteLength { direction, reading, .. } | DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
             if set.other_side.is_some() {
                 return Err(bad(EDIT, "`other_side` is an angle's"));
             }
@@ -702,7 +703,7 @@ fn change(
 /// The direction, reading, side and diameter of a dimension's kind, where it has them.
 fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Reading>, bool, bool) {
     match kind {
-        DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
+        DimensionKind::SilhouetteLength { direction, reading, .. } | DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
             (Some(*direction), Some(*reading), false, false)
         }
         DimensionKind::Angle { reading, other_side, .. } => (None, Some(*reading), *other_side, false),
