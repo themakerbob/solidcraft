@@ -728,6 +728,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_note && let Some(point) = on_paper {
         crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
     }
+    let placing_centre = owns_tools && crate::drawing_workspace::placing_centre(app);
+    if placing_centre && let Some(point) = on_paper {
+        crate::drawing_workspace::dimension::centre_on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, response.clicked());
+    }
     let placing_dimension = owns_tools && crate::drawing_workspace::placing_dimension(app);
     // A placed dimension's text, or a note, under the pointer comes before the tool's pick, as a
     // sketch dimension's text does: it lights up and drags, and nothing under it is picked. Not
@@ -757,7 +761,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing || placing_note || placing_dimension || placing_centre || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,

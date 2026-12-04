@@ -248,7 +248,7 @@ fn a_template_drops_centre_annotations_with_their_views() {
     d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0 })]);
     let point = |name: &str| ModelPoint { body: "Part".into(), origin_feature: 1, edges: vec![name.into()], centre: true, path: Vec::new() };
     let line = d.allocate_id(&mut ids).unwrap();
-    d.add_centre_lines([Arc::new(CentreLine { id: line, view, a: point("a"), b: point("b"), overshoot_mm: 2.0 })]);
+    d.add_centre_lines([Arc::new(CentreLine { id: line, view, a: crate::drawing::centre_line::Anchor::Point(point("a")), b: crate::drawing::centre_line::Anchor::Point(point("b")), overshoot_mm: 2.0 })]);
     d.validate().unwrap();
     let refusal = check(&d).unwrap_err().to_string();
     assert!(refusal.contains("centre marks") && refusal.contains("centre lines"), "{refusal}");

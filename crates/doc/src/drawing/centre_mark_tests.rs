@@ -46,7 +46,7 @@ fn with_symbols_and_centres() -> (Drawing, [u64; 3]) {
     let mut ids = IdSource::seeded(13064);
     let line = d.allocate_id(&mut ids).unwrap();
     let point = |name: &str| ModelPoint { body: "Part".into(), origin_feature: 1, edges: vec![name.into()], centre: true, path: vec![7] };
-    d.add_centre_lines([Arc::new(CentreLine { id: line, view: d.views[0].id, a: point("rim-a"), b: point("rim-b"), overshoot_mm: 2.0 })]);
+    d.add_centre_lines([Arc::new(CentreLine { id: line, view: d.views[0].id, a: crate::drawing::centre_line::Anchor::Point(point("rim-a")), b: crate::drawing::centre_line::Anchor::Point(point("rim-b")), overshoot_mm: 2.0 })]);
     let symbol = d.allocate_id(&mut ids).unwrap();
     d.symbols.add([Arc::new(Symbol {
         id: symbol,
@@ -161,11 +161,11 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     let mut ids = IdSource::seeded(12345);
     let id = d.allocate_id(&mut ids).unwrap();
     let point = |name: &str| ModelPoint { body: "Part".into(), origin_feature: 1, edges: vec![name.into()], centre: true, path: vec![7] };
-    d.add_centre_lines([Arc::new(CentreLine { id, view: d.views[0].id, a: point("rim-a"), b: point("rim-b"), overshoot_mm: 2.0 })]);
+    d.add_centre_lines([Arc::new(CentreLine { id, view: d.views[0].id, a: crate::drawing::centre_line::Anchor::Point(point("rim-a")), b: crate::drawing::centre_line::Anchor::Point(point("rim-b")), overshoot_mm: 2.0 })]);
     d.validate().unwrap();
     let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
     assert_eq!(reopened, d);
-    assert_eq!(reopened.centre_line(id).unwrap().a.path, [7]);
+    assert!(matches!(&reopened.centre_line(id).unwrap().a, crate::drawing::centre_line::Anchor::Point(p) if p.path == [7]));
     let sheet = d.sheets[0].id;
     assert_eq!(d.on_sheet(sheet).centre_lines, [id]);
     let mut invalid = d.clone();
@@ -175,7 +175,7 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     Arc::make_mut(&mut invalid.centre_lines[0]).view = 999;
     assert!(invalid.validate().is_err());
     let mut invalid = d.clone();
-    Arc::make_mut(&mut invalid.centre_lines[0]).a.edges.clear();
+    if let crate::drawing::centre_line::Anchor::Point(p) = &mut Arc::make_mut(&mut invalid.centre_lines[0]).a { p.edges.clear(); }
     let error = invalid.validate().unwrap_err().to_string();
     assert!(error.contains(&format!("centre line {}", ids::encode(id))), "{error}");
     d.remove_sheet(sheet);

@@ -581,7 +581,7 @@ pub(super) fn check_edge(edge: &ModelEdge) -> Result<()> {
 }
 
 /// A point reference's rules.
-fn check_face(face: &ModelFace) -> Result<()> {
+pub(super) fn check_face(face: &ModelFace) -> Result<()> {
     check_body(&face.body, face.origin_feature, &face.path)?;
     check_reference_name(&face.name)
 }
@@ -1507,7 +1507,7 @@ impl<'a> Lookup<'a> {
     /// The straight line `edge` names, from end to end, in the design's frame. The pieces of a
     /// split edge that lie on one line are still that line. Projected angles also
     /// accept a whole named circular edge seen edge-on.
-    fn line(&mut self, edge: &ModelEdge, basis: &Plane, reading: Reading) -> std::result::Result<([Vec3; 2], bool), Status> {
+    pub(super) fn line(&mut self, edge: &ModelEdge, basis: &Plane, reading: Reading) -> std::result::Result<([Vec3; 2], bool), Status> {
         let found = self.edges(edge)?;
         // A circular edge seen edge-on defines a line for a projected angle,
         // but not for a true spatial angle. Do not use a partial split edge.
@@ -1559,7 +1559,7 @@ impl<'a> Lookup<'a> {
 
     /// The point `point` names, in the design's frame: a corner, the one end all its named edges
     /// (or their pieces) share, or a centre.
-    fn projected_point(&mut self, point: &ProjectedPoint, basis: &Plane) -> std::result::Result<(Vec3, bool), Status> {
+    pub(super) fn projected_point(&mut self, point: &ProjectedPoint, basis: &Plane) -> std::result::Result<(Vec3, bool), Status> {
         match point {
             ProjectedPoint::Corner(p) => self.corner(p),
             ProjectedPoint::Silhouette { face, positive, end } => {

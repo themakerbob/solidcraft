@@ -550,6 +550,15 @@ pub struct LineHit {
 /// can't be drawn, or isn't in the scene, has no lines. A view of another configuration evaluates a
 /// copy of the design; the design is unchanged.
 pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+    line_at_impl(s, sheet, point_mm, band_mm, false)
+}
+
+/// Pick a circular model rim before coincident silhouettes or straight strokes.
+pub fn circular_line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+    line_at_impl(s, sheet, point_mm, band_mm, true)
+}
+
+fn line_at_impl(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, circular: bool) -> Result<Option<LineHit>> {
     let d = s.drawing(CMD)?.clone();
     extract(s, sheet)?;
     settle(s, &d);
@@ -563,7 +572,17 @@ pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Res
     let drawn = s.drawing_scenes.views.get(&view).map(|e| &e.drawn);
     let (Some(centre), Some(Drawn { group: Some(group), owners: Some(owners), .. })) = (centre, drawn) else { return Ok(None) };
     // The group is centred on the view, as it was drawn.
-    let Some((at, distance_mm)) = nearest_stroke(&group.items, point_mm - centre, band_mm) else { return Ok(None) };
+    let nearest = if circular {
+        group.items.iter().enumerate().filter_map(|(i, item)| {
+            let (_, Source::Edge { .. }) = owners.items.get(i).copied().flatten()? else { return None };
+            let Item::Stroke { path, .. } = item else { return None };
+            if !path.iter().any(|seg| matches!(seg, Seg2::Arc { .. })) { return None; }
+            nearest_stroke(std::slice::from_ref(item), point_mm - centre, band_mm).map(|(_, distance)| (i, distance))
+        }).min_by(|a, b| a.1.total_cmp(&b.1))
+    } else {
+        nearest_stroke(&group.items, point_mm - centre, band_mm)
+    };
+    let Some((at, distance_mm)) = nearest else { return Ok(None) };
     let Some((body, source)) = owners.items.get(at).copied().flatten().and_then(|(shown, source)| Some((owners.bodies.get(shown)?.clone(), source)))
     else {
         return Ok(None);

@@ -36,6 +36,9 @@ pub struct State {
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
     export: Option<export::ExportForm>,
+    centre_mode: usize,
+    centre_first: Option<(u64, u64, u64, dimension::Picked, Vec2)>,
+    centre_extension: Option<f64>,
     dimension: Option<dimension::Draft>,
     dimension_hover: Option<dimension::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
@@ -315,6 +318,10 @@ pub(crate) fn placing_note(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Note(None))
 }
 
+pub(crate) fn placing_centre(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Centre)
+}
+
 pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
@@ -338,6 +345,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
         || app.drawing_workspace.options.is_some()
         || app.drawing_workspace.add_sheet.is_some()
         || app.drawing_workspace.first_sheet.is_some();
+    app.drawing_workspace.centre_first = None;
     app.drawing_workspace.settings_open = false;
     app.drawing_workspace.sheet_menu = None;
     app.drawing_workspace.rename_sheet = None;
@@ -447,6 +455,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
     let command = match id {
         "drawing.view.base.planned" => "drawing.view.base",
         "drawing.view.projected.planned" => "drawing.view.projected",
+        "drawing.centre_mark" => "drawing.center_mark.add",
         "drawing.dimension" => "drawing.dimension.add",
         "drawing.note" => "drawing.note.add",
         "drawing.parts_list" => "drawing.table.add",
@@ -1379,6 +1388,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if export::panel(app, ui) {
             close_panel(app);
         }
+    } else if placing_centre(app) {
+        dimension::centre_panel(app, ui);
     } else if placing_dimension(app) {
         dimension::panel(app, ui);
     } else if let Some(Tool::Dimension(Some(placed))) = app.drawing_workspace.options {

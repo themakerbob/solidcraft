@@ -4,12 +4,12 @@ use super::CommandSpec;
 use super::drawing_dimension::status_words;
 use super::drawing_view::{centre_warning, check_drawn};
 use crate::params::bad;
-use crate::schema::drawing_centre_line::{AddParams, ChangeResult, EditParams, LineParams, LineResult};
+use crate::schema::drawing_centre_line::{AddParams, AnchorParam, ChangeResult, EditParams, LineParams, LineResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
-use solidcraft_doc::drawing::centre_line::CentreLine;
-use solidcraft_doc::drawing::dimension::{Reference, Status};
+use solidcraft_doc::drawing::centre_line::{Anchor, CentreLine};
+use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::ids;
 use std::sync::Arc;
 
@@ -57,11 +57,15 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let view = request.view.0;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, "centre lines", ADD)?;
-    let resolve = |pick: &crate::schema::drawing_dimension::CornerParam| {
-        s.doc.corner_reference(&s.model, &pick.pick, &pick.path).map_err(|e| bad(ADD, e.to_string()))
+    let resolve = |pick: &AnchorParam| {
+        match pick {
+            AnchorParam::Point(p) => s.doc.corner_reference(&s.model, &p.pick, &p.path).map(Anchor::Point),
+            AnchorParam::Edge { line_edge: p } => s.doc.edge_reference(&s.model, &p.pick, &p.path).map(|edge| Anchor::Edge { edge }),
+            AnchorParam::Silhouette { silhouette_face: p, positive } => s.doc.face_reference(&s.model, &p.pick, &p.path).map(|face| Anchor::Silhouette { face, positive: *positive }),
+        }.map_err(|e| bad(ADD, e.to_string()))
     };
     let (a, b) = (resolve(&request.a)?, resolve(&request.b)?);
-    check_drawn(s, &record, view, [Reference::Point(&a), Reference::Point(&b)], ADD)?;
+    check_drawn(s, &record, view, [a.reference(), b.reference()], ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     let line = CentreLine { id, view, a, b, overshoot_mm: request.overshoot_mm };
     let mut probe = (*record).clone();
@@ -143,7 +147,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         points: r.points.map(|points| points.map(|p| [p.x, p.y, p.z])),
         exact: r.exact,
         candidates,
-        warnings: centre_warning(s, d, line.view, [Reference::Point(&line.a), Reference::Point(&line.b)]),
+        warnings: centre_warning(s, d, line.view, [line.a.reference(), line.b.reference()]),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(EngineError::from)

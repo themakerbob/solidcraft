@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
+use solidcore_record::{Plane, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;
-use super::dimension::{Lookup, ModelPoint, Status, check_point};
+use super::dimension::{Lookup, ModelPoint, ModelEdge, ModelFace, ProjectedPoint, Reference, Status, check_point, check_edge, check_face};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -22,9 +23,50 @@ pub struct CentreLine {
     pub id: u64,
     #[serde(with = "crate::ids")]
     pub view: u64,
-    pub a: ModelPoint,
-    pub b: ModelPoint,
+    pub a: Anchor,
+    pub b: Anchor,
     pub overshoot_mm: f64,
+}
+
+/// Legacy point records retain their original JSON representation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Anchor {
+    Edge { edge: ModelEdge },
+    Silhouette { face: ModelFace, positive: bool },
+    Point(ModelPoint),
+}
+impl Anchor {
+    pub fn reference(&self) -> Reference<'_> {
+        match self { Self::Edge { edge } => Reference::Edge(edge), Self::Silhouette { face, .. } => Reference::Face(face), Self::Point(p) => Reference::Point(p) }
+    }
+    fn check(&self) -> Result<()> {
+        match self { Self::Edge { edge } => check_edge(edge), Self::Silhouette { face, .. } => check_face(face), Self::Point(p) => check_point(p) }
+    }
+    fn segment(&self, lookup: &mut Lookup<'_>, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+        match self {
+            Self::Edge { edge } => lookup.line(edge, basis, super::measure::Reading::Projected),
+            Self::Silhouette { face, positive } => {
+                let get = |lookup: &mut Lookup<'_>, end| lookup.projected_point(&ProjectedPoint::Silhouette { face: face.clone(), positive: *positive, end }, basis);
+                let (a, ea) = get(lookup, false)?;
+                let (b, eb) = get(lookup, true)?;
+                Ok(([a,b], ea && eb))
+            }
+            Self::Point(_) => Err(Status::Unmeasurable("select two lines or two points".into())),
+        }
+    }
+}
+
+/// Bisect parallel projected segments, spanning their combined longitudinal extent.
+pub fn bisect(a: [Vec2;2], b: [Vec2;2]) -> Option<[Vec2;2]> {
+    let dir = (a[1]-a[0]).normalized()?;
+    let other = (b[1]-b[0]).normalized()?;
+    if dir.cross(other).abs() > 1e-5 || (b[0]-a[0]).cross(dir).abs() < 1e-6 { return None; }
+    let origin = (a[0]+b[0])*0.5;
+    let t = [a[0],a[1],b[0],b[1]].map(|p| (p-origin).dot(dir));
+    let lo = t.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = t.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    Some([origin+dir*lo, origin+dir*hi])
 }
 
 impl Record for CentreLine {
@@ -50,15 +92,21 @@ impl Document {
             .map(|id| {
                 let line = drawing.centre_line(*id).ok_or_else(|| DocError::Unknown(format!("centre line {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(line.view)?.basis;
-                let found = lookup.corner(&line.a).and_then(|(a, exact_a)| {
-                    lookup.corner(&line.b).and_then(|(b, exact_b)| {
-                        if !solidcraft_kernel::planar::projected_endpoints_are_distinct(basis, [a, b]) {
-                            Err(Status::Unmeasurable("the centre-line endpoints coincide in the view".into()))
-                        } else {
-                            Ok(([a, b], exact_a && exact_b))
+                let found = (|| {
+                    if let (Anchor::Point(a), Anchor::Point(b)) = (&line.a, &line.b) {
+                        let (a, ea) = lookup.corner(a)?;
+                        let (b, eb) = lookup.corner(b)?;
+                        if !solidcraft_kernel::planar::projected_endpoints_are_distinct(basis, [a,b]) {
+                            return Err(Status::Unmeasurable("the centre-line endpoints coincide in the view".into()));
                         }
-                    })
-                });
+                        return Ok(([a,b], ea && eb));
+                    }
+                    let (a, ea) = line.a.segment(&mut lookup, &basis)?;
+                    let (b, eb) = line.b.segment(&mut lookup, &basis)?;
+                    let points = bisect(a.map(|p| basis.to_local(p)), b.map(|p| basis.to_local(p)))
+                        .ok_or_else(|| Status::Unmeasurable("select two distinct parallel lines".into()))?;
+                    Ok((points.map(|p| basis.to_world(p)), ea && eb))
+                })();
                 Ok(match found {
                     Ok((points, exact)) => Resolved { status: Status::Ok, points: Some(points), exact },
                     Err(status) => Resolved { status, points: None, exact: false },
@@ -84,8 +132,8 @@ impl Drawing {
     pub(super) fn check_centre_lines(&self) -> Result<()> {
         self.centre_lines.check(MAX_CENTRE_LINES, "centre line", |line| {
             require(self.view(line.view).is_some(), || "names a missing view".into())?;
-            check_point(&line.a)?;
-            check_point(&line.b)?;
+            line.a.check()?;
+            line.b.check()?;
             require(line.overshoot_mm.is_finite() && (0.0..=MAX_SIDE_MM).contains(&line.overshoot_mm), || {
                 format!("centre-line paper overshoot is 0 to {MAX_SIDE_MM} mm")
             })

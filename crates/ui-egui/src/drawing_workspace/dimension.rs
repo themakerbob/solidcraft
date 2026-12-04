@@ -842,3 +842,134 @@ mod tests {
         assert!((value - 10.0).abs() < 1e-6, "got {value}, expected 10.0: {added}");
     }
 }
+
+
+// h31: use the existing associative centre annotation commands.
+pub(super) fn centre_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let old = app.drawing_workspace.centre_mode;
+    ui.radio_value(&mut app.drawing_workspace.centre_mode, 0, "Centre mark");
+    ui.radio_value(&mut app.drawing_workspace.centre_mode, 1, "Centre line (two edges or rims)");
+    ui.radio_value(&mut app.drawing_workspace.centre_mode, 2, "Automatic marks on");
+    ui.radio_value(&mut app.drawing_workspace.centre_mode, 3, "Automatic marks off");
+    if old != app.drawing_workspace.centre_mode {
+        app.drawing_workspace.centre_first = None;
+    }
+    let extension = app.drawing_workspace.centre_extension.get_or_insert(2.0);
+    ui.add(egui::DragValue::new(extension).range(0.0..=20.0).speed(0.1).suffix(" mm"));
+    ui.label(match app.drawing_workspace.centre_mode {
+        0 => "Click a circular edge or arc.",
+        1 if app.drawing_workspace.centre_first.is_some() => "Click a second parallel edge or circular rim in the same view.",
+        1 => "Click a straight edge, cylinder silhouette or circular rim.",
+        _ => "Click an edge in the target view.",
+    });
+    if ui_kit::button(ui, "Finish", Button::Normal).clicked() { close_panel(app); }
+}
+
+// Validate the actual model edge, including circular rims projected edge-on.
+fn centre_anchor(app: &SolveApp, view: u64, edge: &Picked) -> Option<Vec2> {
+    if edge.is_outline() { return None; }
+    // A face-on analytic arc is already certified by the drawing projection.
+    // Do not require a second, mesh-based circle fit just to highlight it.
+    if let Shape::Round(c) = edge.shape { return Some(c); }
+    let drawing = app.session.drawing(COMMAND).ok()?;
+    let resolved = drawing.resolve_view(view).ok()?;
+    let mut sessions = solidcraft_engine::drawing_view::ViewSessions::new(&app.session);
+    let source = sessions.of(&resolved).ok()?;
+    let pick = EdgePick::Index { body: edge.body.clone(), index: edge.index() };
+    source.doc.corner_reference(&source.model, &CornerPick::Centre(pick), &edge.path).ok()?;
+    match edge.shape {
+        Shape::Straight([a,b]) => Some((a+b)*0.5),
+        _ => None,
+    }
+}
+
+// A straight projected stroke is a line unless it is a circular model rim.
+fn centre_line_pick(app: &SolveApp, view: u64, edge: &Picked) -> Option<(Value, Option<[Vec2;2]>, Vec2)> {
+    if let Some(c) = centre_anchor(app, view, edge) { return Some((edge.centre(), None, c)); }
+    let Shape::Straight([a,b]) = edge.shape else { return None };
+    let param = if edge.is_outline() {
+        let drawing = app.session.drawing(COMMAND).ok()?;
+        let resolved = drawing.resolve_view(view).ok()?;
+        let mut sessions = solidcraft_engine::drawing_view::ViewSessions::new(&app.session);
+        let source = sessions.of(&resolved).ok()?;
+        let face = source.doc.face_reference(&source.model, &EdgePick::Index { body: edge.body.clone(), index: edge.index() }, &edge.path).ok()?;
+        let generators = source.doc.cylinder_generators(&source.model, &face, &resolved.basis).ok()?;
+        let frame = drawing_scene::cached_view_frame(&app.session, drawing.id, view)?;
+        let centre = drawing.view_centre(view).ok()?;
+        let dir = (b-a).normalized()?;
+        let distance = |i: usize| (frame.to_paper(generators[i][0])+centre-a).cross(dir).abs();
+        let (x,y) = (distance(0),distance(1));
+        if x.min(y) > 1e-4 || (x-y).abs() < 1e-6 { return None; }
+        json!({"silhouette_face": edge.edge(), "positive": x<y})
+    } else {
+        json!({"line_edge": edge.edge()})
+    };
+    Some((param, Some([a,b]), (a+b)*0.5))
+}
+
+pub(crate) fn centre_on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen,
+    sheet: u64, point: Vec2, band: f64, clicked: bool) {
+    let revision = app.session.revision;
+    let mode = app.drawing_workspace.centre_mode;
+    let extension = app.drawing_workspace.centre_extension.unwrap_or(2.0);
+    let first = app.drawing_workspace.centre_first.take().filter(|(s,r,_,_,_)| *s == sheet && *r == revision);
+    app.drawing_workspace.centre_first = first.clone();
+    if let Some((_,_,_,edge,_)) = &first { paint_pick(painter, at, edge.shape, &edge.stroke); }
+    let picked = if mode < 2 {
+        match drawing_scene::circular_line_at(&mut app.session, sheet, point, band) {
+            Ok(None) => drawing_scene::line_at(&mut app.session, sheet, point, band),
+            other => other,
+        }
+    } else {
+        drawing_scene::line_at(&mut app.session, sheet, point, band)
+    };
+    let hit = match picked {
+        Ok(Some(hit)) => hit,
+        Ok(None) => return,
+        Err(e) => { if clicked { app.set_status(e.to_string(), true); } return; }
+    };
+    let view = hit.view;
+    let of = match hit.source { Source::Edge { edge, .. } => Of::Edge(edge), Source::Silhouette { face } => Of::Outline(face) };
+    let edge = Picked { body: hit.body.body, path: hit.body.path, of, shape: shape_of(&hit.path), stroke: hit.path };
+    let line_pick = if mode == 1 { centre_line_pick(app, view, &edge) } else { None };
+    let anchor = if mode == 1 { line_pick.as_ref().map(|(_,_,c)| *c) } else if mode == 0 { centre_anchor(app, view, &edge) } else { None };
+    if mode < 2 && anchor.is_none() {
+        if clicked { app.set_status("Select eligible geometry: a circular rim, or two parallel lines in centre-line mode.", true); }
+        return;
+    }
+    if let Some((_,_,v,old,c)) = &first {
+        if *v != view || old.same(&edge) {
+            if clicked { app.set_status("Select different geometry in the same view.", true); }
+            return;
+        }
+        let preview = match (centre_line_pick(app, view, old), &line_pick) {
+            (Some((_,Some(a),_)), Some((_,Some(b),_))) => solidcraft_engine::doc::drawing::centre_line::bisect(a,*b),
+            (Some((_,None,_)), Some((_,None,b))) => Some([*c,*b]),
+            _ => None,
+        };
+        let Some([a,b]) = preview else {
+            if clicked { app.set_status("Select two parallel lines or two circular rims.", true); }
+            return;
+        };
+        let Some(dir) = (b-a).normalized() else { return; };
+        painter.line_segment([at.screen(a-dir*extension), at.screen(b+dir*extension)], egui::Stroke::new(1.5, Tokens::get().accent));
+    }
+    paint_pick(painter, at, edge.shape, &edge.stroke);
+    if !clicked { return; }
+    let result = match mode {
+        0 => app.run("drawing.center_mark.add", json!({"view": ids::encode(view), "edge": edge.edge(), "overshoot_mm": extension})),
+        1 => {
+            let Some((_,_,_,old,_)) = first else {
+                if let Some(c) = anchor { app.drawing_workspace.centre_first = Some((sheet,revision,view,edge,c)); }
+                return;
+            };
+            let Some((a,_,_)) = centre_line_pick(app, view, &old) else { return; };
+            let Some((b,_,_)) = line_pick else { return; };
+            let result = app.run("drawing.center_line.add", json!({"view": ids::encode(view), "a": a, "b": b, "overshoot_mm": extension}));
+            if result.is_ok() { app.drawing_workspace.centre_first = None; }
+            result
+        }
+        _ => app.run("drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": mode == 2})),
+    };
+    if let Err(e) = result { app.set_status(e, true); }
+}

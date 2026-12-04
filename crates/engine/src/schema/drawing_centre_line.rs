@@ -1,6 +1,6 @@
 //! Command contracts for manual centre lines.
 
-use super::drawing_dimension::{CandidateResult, CornerParam};
+use super::drawing_dimension::{CandidateResult, CornerParam, EdgeParam, FaceParam};
 use super::drawing_view::ViewIdParam;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -30,12 +30,20 @@ impl JsonSchema for LineId {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum AnchorParam {
+    Edge { line_edge: EdgeParam },
+    Silhouette { silhouette_face: FaceParam, positive: bool },
+    Point(CornerParam),
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
     pub view: ViewIdParam,
-    pub a: CornerParam,
-    pub b: CornerParam,
+    pub a: AnchorParam,
+    pub b: AnchorParam,
     pub overshoot_mm: f64,
 }
 
